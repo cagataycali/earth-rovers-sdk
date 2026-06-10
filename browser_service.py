@@ -46,8 +46,10 @@ class BrowserService:
                 await self.page.setExtraHTTPHeaders(
                     {"Accept-Language": "en-US,en;q=0.9"}
                 )
+                sdk_port = os.getenv("SDK_PORT", "8000")
                 await self.page.goto(
-                    "http://127.0.0.1:8000/sdk", {"waitUntil": "networkidle2"}
+                    f"http://127.0.0.1:{sdk_port}/sdk",
+                    {"waitUntil": "networkidle2"},
                 )
                 await self.page.click("#join")
                 await self.page.waitForSelector("video")
