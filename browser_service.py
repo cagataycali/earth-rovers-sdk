@@ -169,6 +169,41 @@ class BrowserService:
 
         return result
 
+    # ---- Rover audio bridge (mic in / raw speaker out) ----
+    async def start_rover_mic(self, target_rate: int = 16000) -> bool:
+        await self.initialize_browser()
+        return bool(await self.page.evaluate(
+            "(r) => window.startRoverMicCapture(r)", target_rate))
+
+    async def drain_rover_mic(self) -> dict:
+        await self.initialize_browser()
+        return await self.page.evaluate("() => window.drainRoverMic()")
+
+    async def stop_rover_mic(self) -> bool:
+        if not self.page:
+            return True
+        return bool(await self.page.evaluate("() => window.stopRoverMicCapture()"))
+
+    async def start_rover_speaker(self, rate: int = 24000) -> bool:
+        await self.initialize_browser()
+        return bool(await self.page.evaluate(
+            "(r) => window.startRoverSpeaker(r)", rate))
+
+    async def push_rover_audio(self, b64: str) -> bool:
+        await self.initialize_browser()
+        return bool(await self.page.evaluate(
+            "(b) => window.pushRoverAudio(b)", b64))
+
+    async def clear_rover_audio(self) -> bool:
+        if not self.page:
+            return True
+        return bool(await self.page.evaluate("() => window.clearRoverAudio()"))
+
+    async def stop_rover_speaker(self) -> bool:
+        if not self.page:
+            return True
+        return bool(await self.page.evaluate("() => window.stopRoverSpeaker()"))
+
     async def close_browser(self):
         if self.browser:
             await self.browser.close()

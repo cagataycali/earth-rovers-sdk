@@ -424,12 +424,106 @@ async def speak(request: Request):
     try:
         audio_path = await generate_speech(text, "static/tts_output")
         audio_filename = os.path.basename(audio_path)
-        audio_url = f"http://127.0.0.1:8000/static/{audio_filename}"
+        audio_url = f"http://127.0.0.1:{os.getenv('SDK_PORT', '8001')}/static/{audio_filename}"
         await browser_service.speak(audio_url)
         return {"message": "Speech sent to rover"}
     except Exception as e:
         logger.error("Error in /speak: %s", str(e))
         raise HTTPException(status_code=500, detail=f"TTS failed: {str(e)}") from e
+
+
+@app.post("/rover-mic/start")
+async def rover_mic_start(request: Request):
+    await need_start_mission()
+    if not auth_response_data:
+        await auth()
+    try:
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:
+            pass
+        rate = int(body.get("rate", 16000))
+        ok = await browser_service.start_rover_mic(rate)
+        if not ok:
+            raise HTTPException(status_code=409, detail="No rover audio track yet")
+        return {"message": "rover mic capture started", "rate": rate}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("rover-mic/start error: %s", str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@app.get("/rover-mic")
+async def rover_mic_drain():
+    """Drain buffered rover-mic PCM16 chunks (base64). {rate, chunks:[b64,...]}"""
+    try:
+        return await browser_service.drain_rover_mic()
+    except Exception as e:
+        logger.error("rover-mic drain error: %s", str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@app.post("/rover-mic/stop")
+async def rover_mic_stop():
+    try:
+        await browser_service.stop_rover_mic()
+        return {"message": "rover mic capture stopped"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@app.post("/rover-speaker/start")
+async def rover_speaker_start(request: Request):
+    await need_start_mission()
+    if not auth_response_data:
+        await auth()
+    try:
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:
+            pass
+        rate = int(body.get("rate", 24000))
+        ok = await browser_service.start_rover_speaker(rate)
+        return {"message": "rover speaker started", "rate": rate, "ok": ok}
+    except Exception as e:
+        logger.error("rover-speaker/start error: %s", str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@app.post("/rover-speaker/push")
+async def rover_speaker_push(request: Request):
+    """Push base64 PCM16 mono audio to the rover speaker. {audio: b64}"""
+    body = await request.json()
+    b64 = body.get("audio")
+    if not b64:
+        raise HTTPException(status_code=400, detail="audio (base64 pcm16) required")
+    try:
+        await browser_service.push_rover_audio(b64)
+        return {"message": "ok"}
+    except Exception as e:
+        logger.error("rover-speaker/push error: %s", str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@app.post("/rover-speaker/clear")
+async def rover_speaker_clear():
+    try:
+        await browser_service.clear_rover_audio()
+        return {"message": "cleared"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@app.post("/rover-speaker/stop")
+async def rover_speaker_stop():
+    try:
+        await browser_service.stop_rover_speaker()
+        return {"message": "rover speaker stopped"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @app.get("/screenshot")

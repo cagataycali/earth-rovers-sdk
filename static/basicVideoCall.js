@@ -494,3 +494,187 @@ async function playAudioToRover(audioUrl) {
   });
 }
 window.playAudioToRover = playAudioToRover;
+
+/* ============================================================
+ * Rover MIC capture → PCM16 ring buffer (polled by Python /mic)
+ * Taps the rover's remote Agora audioTrack, downsamples to
+ * target sample rate (default 16k), buffers base64 PCM16 chunks.
+ * ============================================================ */
+window.__roverMic = {
+  buffer: [],        // array of base64 PCM16 strings
+  maxChunks: 200,    // ring cap (~ a few seconds)
+  ctx: null,
+  node: null,
+  src: null,
+  running: false,
+  targetRate: 16000,
+};
+
+function _floatTo16BitPCM(float32) {
+  const out = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i++) {
+    let s = Math.max(-1, Math.min(1, float32[i]));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return out;
+}
+
+function _downsample(float32, inRate, outRate) {
+  if (outRate === inRate) return float32;
+  const ratio = inRate / outRate;
+  const newLen = Math.round(float32.length / ratio);
+  const result = new Float32Array(newLen);
+  let pos = 0, idx = 0;
+  while (pos < newLen) {
+    const next = Math.round((pos + 1) * ratio);
+    let sum = 0, count = 0;
+    for (let i = idx; i < next && i < float32.length; i++) { sum += float32[i]; count++; }
+    result[pos] = count ? sum / count : 0;
+    pos++; idx = next;
+  }
+  return result;
+}
+
+function _b64FromInt16(int16) {
+  const bytes = new Uint8Array(int16.buffer);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+/* Start capturing rover mic. Returns true if a remote audio track was found. */
+async function startRoverMicCapture(targetRate) {
+  const M = window.__roverMic;
+  M.targetRate = targetRate || 16000;
+  if (M.running) return true;
+
+  // Find the rover's remote audio track from any subscribed remote user.
+  let track = null;
+  try {
+    if (typeof remoteUsers !== "undefined" && remoteUsers) {
+      for (const k in remoteUsers) {
+        const u = remoteUsers[k];
+        if (u && u.audioTrack) { track = u.audioTrack; break; }
+      }
+    }
+  } catch (e) {}
+  if (!track && typeof client !== "undefined" && client && client.remoteUsers) {
+    for (const u of client.remoteUsers) {
+      if (u && u.audioTrack) { track = u.audioTrack; break; }
+    }
+  }
+  if (!track) return false;
+
+  const mst = track.getMediaStreamTrack
+    ? track.getMediaStreamTrack()
+    : (track._mediaStreamTrack || null);
+  if (!mst) return false;
+
+  const stream = new MediaStream([mst]);
+  M.ctx = new AudioContext();
+  M.src = M.ctx.createMediaStreamSource(stream);
+  // ScriptProcessor: widely supported in Chromium, no worklet file needed.
+  M.node = M.ctx.createScriptProcessor(4096, 1, 1);
+  const inRate = M.ctx.sampleRate;
+  M.node.onaudioprocess = (ev) => {
+    const input = ev.inputBuffer.getChannelData(0);
+    const ds = _downsample(input, inRate, M.targetRate);
+    const pcm16 = _floatTo16BitPCM(ds);
+    M.buffer.push(_b64FromInt16(pcm16));
+    if (M.buffer.length > M.maxChunks) M.buffer.shift();
+  };
+  M.src.connect(M.node);
+  M.node.connect(M.ctx.destination); // keep graph alive (muted dest ok)
+  M.running = true;
+  return true;
+}
+
+/* Drain and return all buffered base64 PCM16 chunks. */
+function drainRoverMic() {
+  const M = window.__roverMic;
+  const chunks = M.buffer;
+  M.buffer = [];
+  return { rate: M.targetRate, chunks: chunks };
+}
+
+function stopRoverMicCapture() {
+  const M = window.__roverMic;
+  try { if (M.node) M.node.disconnect(); } catch (e) {}
+  try { if (M.src) M.src.disconnect(); } catch (e) {}
+  try { if (M.ctx) M.ctx.close(); } catch (e) {}
+  M.running = false; M.buffer = [];
+  return true;
+}
+
+window.startRoverMicCapture = startRoverMicCapture;
+window.drainRoverMic = drainRoverMic;
+window.stopRoverMicCapture = stopRoverMicCapture;
+
+/* ============================================================
+ * Raw PCM16 → rover speaker (real-time bidi output path).
+ * Maintains ONE persistent custom audio track published to the
+ * Agora channel; queued PCM chunks are scheduled back-to-back.
+ * ============================================================ */
+window.__roverOut = { ctx: null, track: null, nextTime: 0, published: false, rate: 24000 };
+
+async function startRoverSpeaker(rate) {
+  const O = window.__roverOut;
+  O.rate = rate || 24000;
+  if (O.published) return true;
+  O.ctx = new AudioContext({ sampleRate: O.rate });
+  const dest = O.ctx.createMediaStreamDestination();
+  O._dest = dest;
+  O.track = AgoraRTC.createCustomAudioTrack({
+    mediaStreamTrack: dest.stream.getAudioTracks()[0],
+  });
+  await client.publish(O.track);
+  O.published = true;
+  O.nextTime = O.ctx.currentTime;
+  return true;
+}
+
+/* Enqueue base64 PCM16 mono @ O.rate, schedule for playback into rover. */
+function pushRoverAudio(b64) {
+  const O = window.__roverOut;
+  if (!O.published || !O.ctx) return false;
+  const bin = atob(b64);
+  const len = bin.length / 2;
+  const i16 = new Int16Array(len);
+  for (let i = 0; i < len; i++) {
+    const lo = bin.charCodeAt(i * 2), hi = bin.charCodeAt(i * 2 + 1);
+    let v = (hi << 8) | lo;
+    if (v >= 0x8000) v -= 0x10000;
+    i16[i] = v;
+  }
+  const f32 = new Float32Array(len);
+  for (let i = 0; i < len; i++) f32[i] = i16[i] / 0x8000;
+  const buf = O.ctx.createBuffer(1, len, O.rate);
+  buf.copyToChannel(f32, 0);
+  const src = O.ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(O._dest);
+  const now = O.ctx.currentTime;
+  if (O.nextTime < now) O.nextTime = now;
+  src.start(O.nextTime);
+  O.nextTime += buf.duration;
+  return true;
+}
+
+function clearRoverAudio() {
+  const O = window.__roverOut;
+  if (O.ctx) O.nextTime = O.ctx.currentTime; // drop scheduled future (best-effort)
+  return true;
+}
+
+async function stopRoverSpeaker() {
+  const O = window.__roverOut;
+  try { if (O.published && O.track) { await client.unpublish(O.track); O.track.close(); } } catch (e) {}
+  try { if (O.ctx) await O.ctx.close(); } catch (e) {}
+  O.published = false; O.ctx = null; O.track = null;
+  return true;
+}
+
+window.startRoverSpeaker = startRoverSpeaker;
+window.pushRoverAudio = pushRoverAudio;
+window.clearRoverAudio = clearRoverAudio;
+window.stopRoverSpeaker = stopRoverSpeaker;
