@@ -335,7 +335,12 @@ async function processSubscriptionQueue() {
         user.videoTrack.captureEnabled = true;
       }
       if (mediaType === "audio") {
-        user.audioTrack.play();
+        // Do NOT leak the rover's remote audio out the local (MacBook) speakers
+        // when we're bridging audio programmatically for the voice agent.
+        // window.__localAudioPlayback defaults to false (set true to monitor).
+        if (window.__localAudioPlayback === true) {
+          user.audioTrack.play();
+        }
       }
 
       resolve();
@@ -584,7 +589,13 @@ async function startRoverMicCapture(targetRate) {
     if (M.buffer.length > M.maxChunks) M.buffer.shift();
   };
   M.src.connect(M.node);
-  M.node.connect(M.ctx.destination); // keep graph alive (muted dest ok)
+  // Keep the ScriptProcessor graph alive WITHOUT playing the rover mic out
+  // the local (MacBook) speakers: route through a zero-gain node to the
+  // destination. connect(ctx.destination) directly WOULD leak audio locally.
+  M._silent = M.ctx.createGain();
+  M._silent.gain.value = 0;
+  M.node.connect(M._silent);
+  M._silent.connect(M.ctx.destination);
   M.running = true;
   return true;
 }
@@ -600,6 +611,7 @@ function drainRoverMic() {
 function stopRoverMicCapture() {
   const M = window.__roverMic;
   try { if (M.node) M.node.disconnect(); } catch (e) {}
+  try { if (M._silent) M._silent.disconnect(); } catch (e) {}
   try { if (M.src) M.src.disconnect(); } catch (e) {}
   try { if (M.ctx) M.ctx.close(); } catch (e) {}
   M.running = false; M.buffer = [];
