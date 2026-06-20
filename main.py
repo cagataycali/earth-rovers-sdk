@@ -95,6 +95,45 @@ app.mount("/static", StaticFiles(directory="./static"), name="static")
 browser_service = BrowserService()
 
 
+# 🚀 Auto-join on startup — warms the headless browser so the rover joins the
+# Agora channel and starts streaming the moment the service boots. No human
+# "click to Join" needed, ever. Retries in the background until creds/mission
+# are ready (idempotent: initialize_browser() is a no-op once joined).
+AUTO_JOIN = os.getenv("AUTO_JOIN", "true").lower() == "true"
+AUTO_JOIN_RETRY_SECONDS = int(os.getenv("AUTO_JOIN_RETRY_SECONDS", "10"))
+
+
+async def _auto_join_loop():
+    # Give the SDK a beat to finish booting.
+    await asyncio.sleep(2)
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            # Populate auth tokens (from env or Frodobots /sdk/token).
+            # If a mission is required, it must be started first to get tokens.
+            await auth_common()
+            if not auth_response_data:
+                raise RuntimeError("no auth tokens yet (start a mission?)")
+
+            # This clicks #join headlessly and waits for the video stream.
+            await browser_service.initialize_browser()
+            logger.info("✅ Auto-join complete — rover joined Agora & streaming (attempt %s)", attempt)
+            return
+        except Exception as e:
+            logger.warning("⏳ Auto-join not ready (attempt %s): %s — retrying in %ss",
+                           attempt, e, AUTO_JOIN_RETRY_SECONDS)
+            await asyncio.sleep(AUTO_JOIN_RETRY_SECONDS)
+
+
+@app.on_event("startup")
+async def _startup_auto_join():
+    if AUTO_JOIN:
+        asyncio.create_task(_auto_join_loop())
+    else:
+        logger.info("AUTO_JOIN disabled — rover joins lazily on first frame/data request")
+
+
 async def auth_common():
     global auth_response_data
     auth_response_data = get_env_tokens()

@@ -1,5 +1,6 @@
 import os
 import time
+import asyncio
 from pyppeteer import launch
 from dotenv import load_dotenv
 
@@ -22,9 +23,20 @@ class BrowserService:
         self.browser = None
         self.page = None
         self.default_viewport = {"width": 3840, "height": 2160}
+        # Serialize browser init so concurrent frame/data requests don't race
+        # (multiple page.goto / page.click on a half-built page → NoneType errors,
+        #  and ERR_ABORTED from piling requests onto a single Chrome tab).
+        self._init_lock = asyncio.Lock()
 
     async def initialize_browser(self):
-        if not self.browser:
+        # Fast path: already initialized.
+        if self.browser and self.page:
+            return
+        async with self._init_lock:
+            # Double-check inside the lock — another coroutine may have just
+            # finished initializing while we were waiting.
+            if self.browser and self.page:
+                return
             try:
                 executable_path = os.getenv(
                     "CHROME_EXECUTABLE_PATH",
