@@ -126,12 +126,64 @@ async def _auto_join_loop():
             await asyncio.sleep(AUTO_JOIN_RETRY_SECONDS)
 
 
+# 🩺 Video watchdog — the rover dropping off Agora (power cycle, LTE blip)
+# removes the remote player from the page and nothing re-creates it, so the
+# SDK would serve "Front frame not available" forever while /data still works.
+# Poll the front video; after VIDEO_WATCHDOG_MISSES consecutive misses re-auth
+# (fresh RTC/RTM tokens) and rejoin. Exponential backoff while the rover is
+# genuinely offline.
+VIDEO_WATCHDOG = os.getenv("VIDEO_WATCHDOG", "true").lower() == "true"
+VIDEO_WATCHDOG_INTERVAL = float(os.getenv("VIDEO_WATCHDOG_INTERVAL", "5"))
+VIDEO_WATCHDOG_MISSES = int(os.getenv("VIDEO_WATCHDOG_MISSES", "6"))
+
+
+async def _video_watchdog_loop():
+    await asyncio.sleep(45)  # let auto-join land first
+    misses, backoff = 0, 30
+    while True:
+        await asyncio.sleep(VIDEO_WATCHDOG_INTERVAL)
+        if not browser_service.is_ready():
+            misses = 0
+            continue
+        if await browser_service.video_alive():
+            misses, backoff = 0, 30
+            continue
+        misses += 1
+        if misses < VIDEO_WATCHDOG_MISSES:
+            continue
+        logger.warning("🩺 video watchdog: no front video for ~%.0fs — re-auth + rejoin Agora",
+                       misses * VIDEO_WATCHDOG_INTERVAL)
+        try:
+            await auth_common()
+            await browser_service.rejoin()
+            logger.info("✅ video watchdog: rejoined — front video is back")
+            misses, backoff = 0, 30
+        except Exception as e:
+            logger.warning("🩺 video watchdog: rejoin failed (%s) — retry in %ss", e, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 300)
+            misses = 0
+
+
 @app.on_event("startup")
 async def _startup_auto_join():
     if AUTO_JOIN:
         asyncio.create_task(_auto_join_loop())
+    if VIDEO_WATCHDOG:
+        asyncio.create_task(_video_watchdog_loop())
     else:
         logger.info("AUTO_JOIN disabled — rover joins lazily on first frame/data request")
+
+
+@app.on_event("shutdown")
+async def _shutdown_close_browser():
+    """Close the headless Chrome cleanly on app shutdown so we don't leak
+    Chrome processes / profile locks. Best-effort."""
+    try:
+        await browser_service.close_browser()
+        logger.info("✅ Browser closed cleanly on shutdown")
+    except Exception as e:
+        logger.warning("Browser close on shutdown failed: %s", e)
 
 
 async def auth_common():

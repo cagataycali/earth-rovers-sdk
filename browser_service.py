@@ -1,6 +1,7 @@
 import os
 import time
 import asyncio
+import shutil
 from pyppeteer import launch
 from dotenv import load_dotenv
 
@@ -23,6 +24,12 @@ class BrowserService:
         self.browser = None
         self.page = None
         self.default_viewport = {"width": 3840, "height": 2160}
+        # FIXED profile dir → pyppeteer reuses ONE profile forever instead of
+        # creating a new random tmp profile (~127MB) on every launch(). This
+        # was the root cause of the 449GB .dev_profile/tmpXXXX leak.
+        self._user_data_dir = os.getenv(
+            "CHROME_USER_DATA_DIR", "/root/.local/share/pyppeteer/scout_profile"
+        )
         # Serialize browser init so concurrent frame/data requests don't race
         # (multiple page.goto / page.click on a half-built page → NoneType errors,
         #  and ERR_ABORTED from piling requests onto a single Chrome tab).
@@ -45,6 +52,7 @@ class BrowserService:
                 self.browser = await launch(
                     executablePath=executable_path,
                     headless=True,
+                    userDataDir=self._user_data_dir,
                     args=[
                         "--ignore-certificate-errors",
                         "--no-sandbox",
@@ -83,6 +91,48 @@ class BrowserService:
                 self.page = None
                 await self.close_browser()
                 raise
+
+    def is_ready(self) -> bool:
+        return bool(self.browser and self.page)
+
+    async def video_alive(self) -> bool:
+        """True when the rover's front video element exists and carries pixels.
+        After a rover power-cycle Agora fires user-unpublished, the page removes
+        #player-1000, and nothing re-creates it — this is what the watchdog polls."""
+        if not self.is_ready():
+            return False
+        try:
+            return bool(await self.page.evaluate(
+                """() => {
+                    const v = document.querySelector('#player-1000 video');
+                    return !!v && v.videoWidth > 0;
+                }"""
+            ))
+        except Exception:
+            return False
+
+    async def rejoin(self) -> None:
+        """Re-establish the Agora session on the existing tab (reload + #join).
+        Falls back to a full Chrome relaunch if the page is wedged."""
+        async with self._init_lock:
+            if self.page:
+                try:
+                    await self.page.reload({"waitUntil": "networkidle2"})
+                    await self.page.click("#join")
+                    await self.page.waitForSelector("video", {"timeout": 30000})
+                    await self.page.waitForSelector("#map", {"timeout": 30000})
+                    await self.page.waitFor(2000)
+                    await self.page.evaluate(f"""() => {{
+                        window.initializeImageParams({{
+                            imageFormat: "{FORMAT}",
+                            imageQuality: {QUALITY}
+                        }});
+                    }}""")
+                    return
+                except Exception as e:
+                    print(f"rejoin via reload failed ({e}); relaunching browser")
+            await self.close_browser()
+        await self.initialize_browser()
 
     async def take_screenshot(self, video_output_folder: str, elements: list):
         await self.initialize_browser()
