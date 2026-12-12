@@ -547,35 +547,52 @@ function _b64FromInt16(int16) {
   return btoa(bin);
 }
 
+/* The rover's current remote audio MediaStreamTrack (a live one if there is one), or null.
+ * Agora hands out a NEW track whenever the rover reconnects or re-publishes audio. */
+function _roverMicTrack() {
+  const tracks = [];
+  const add = (u) => {
+    const t = u && u.audioTrack;
+    const mst = t && (t.getMediaStreamTrack ? t.getMediaStreamTrack() : t._mediaStreamTrack);
+    if (mst) tracks.push(mst);
+  };
+  try {
+    if (typeof remoteUsers !== "undefined" && remoteUsers) {
+      for (const k in remoteUsers) add(remoteUsers[k]);
+    }
+  } catch (e) {}
+  try {
+    if (typeof client !== "undefined" && client && client.remoteUsers) client.remoteUsers.forEach(add);
+  } catch (e) {}
+  return tracks.find((t) => t.readyState === "live") || tracks[0] || null;
+}
+
+/* Point the running capture graph at the rover's current track. Without this the capture
+ * stays on the old, ended track after a reconnect and hands out pure silence (all zeros). */
+function _healRoverMic() {
+  const M = window.__roverMic;
+  if (!M.running || !M.ctx) return;
+  const mst = _roverMicTrack();
+  if (!mst || (M.mst && M.mst.id === mst.id && M.mst.readyState === "live")) return;
+  try { if (M.src) M.src.disconnect(); } catch (e) {}
+  M.mst = mst;
+  M.src = M.ctx.createMediaStreamSource(new MediaStream([mst]));
+  M.src.connect(M.node);
+  M.reattached = (M.reattached || 0) + 1;
+  console.log(`rover mic re-attached to track ${mst.id} (${M.reattached})`);
+}
+
 /* Start capturing rover mic. Returns true if a remote audio track was found. */
 async function startRoverMicCapture(targetRate) {
   const M = window.__roverMic;
   M.targetRate = targetRate || 16000;
-  if (M.running) return true;
+  if (M.running) { _healRoverMic(); return true; }
 
-  // Find the rover's remote audio track from any subscribed remote user.
-  let track = null;
-  try {
-    if (typeof remoteUsers !== "undefined" && remoteUsers) {
-      for (const k in remoteUsers) {
-        const u = remoteUsers[k];
-        if (u && u.audioTrack) { track = u.audioTrack; break; }
-      }
-    }
-  } catch (e) {}
-  if (!track && typeof client !== "undefined" && client && client.remoteUsers) {
-    for (const u of client.remoteUsers) {
-      if (u && u.audioTrack) { track = u.audioTrack; break; }
-    }
-  }
-  if (!track) return false;
-
-  const mst = track.getMediaStreamTrack
-    ? track.getMediaStreamTrack()
-    : (track._mediaStreamTrack || null);
+  const mst = _roverMicTrack();
   if (!mst) return false;
 
   const stream = new MediaStream([mst]);
+  M.mst = mst;
   M.ctx = new AudioContext();
   M.src = M.ctx.createMediaStreamSource(stream);
   // ScriptProcessor: widely supported in Chromium, no worklet file needed.
@@ -603,6 +620,7 @@ async function startRoverMicCapture(targetRate) {
 /* Drain and return all buffered base64 PCM16 chunks. */
 function drainRoverMic() {
   const M = window.__roverMic;
+  try { _healRoverMic(); } catch (e) {}
   const chunks = M.buffer;
   M.buffer = [];
   return { rate: M.targetRate, chunks: chunks };
@@ -614,7 +632,7 @@ function stopRoverMicCapture() {
   try { if (M._silent) M._silent.disconnect(); } catch (e) {}
   try { if (M.src) M.src.disconnect(); } catch (e) {}
   try { if (M.ctx) M.ctx.close(); } catch (e) {}
-  M.running = false; M.buffer = [];
+  M.running = false; M.buffer = []; M.mst = null;
   return true;
 }
 

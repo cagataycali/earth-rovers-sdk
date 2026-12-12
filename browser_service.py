@@ -49,6 +49,7 @@ class BrowserService:
                     "CHROME_EXECUTABLE_PATH",
                     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
                 )
+                self._kill_profile_chromium()     # a leftover from a failed init holds the lock
                 self.browser = await launch(
                     executablePath=executable_path,
                     headless=True,
@@ -56,6 +57,7 @@ class BrowserService:
                     args=[
                         "--ignore-certificate-errors",
                         "--no-sandbox",
+                        "--disable-dev-shm-usage",
                         "--autoplay-policy=no-user-gesture-required",
                         "--use-fake-ui-for-media-stream",
                         f"--window-size={self.default_viewport['width']},{self.default_viewport['height']}",
@@ -87,10 +89,66 @@ class BrowserService:
                 await self.page.evaluate(call)
             except Exception as e:
                 print(f"Error initializing browser: {e}")
-                self.browser = None
-                self.page = None
-                await self.close_browser()
+                # Close BEFORE forgetting it: nulling self.browser first made close_browser() a
+                # no-op, so the Chromium lived on holding the profile's SingletonLock and every
+                # retry died with "Browser closed unexpectedly" (and left zombies behind).
+                browser, self.browser, self.page = self.browser, None, None
+                if browser is not None:
+                    try:
+                        await asyncio.wait_for(browser.close(), 10)
+                    except Exception:
+                        pass
+                self._kill_profile_chromium()
                 raise
+
+    def _kill_profile_chromium(self) -> None:
+        """Kill any Chromium still running on our profile dir and drop its stale locks.
+
+        Only one Chromium may own a user-data-dir; an orphan from an earlier failed launch
+        makes every new launch abort. This SDK is the only user of the profile."""
+        import glob
+        import signal
+        import subprocess
+        try:
+            out = subprocess.run(["pgrep", "-f", f"user-data-dir={self._user_data_dir}"],
+                                 capture_output=True, text=True, timeout=5).stdout.split()
+            for pid in out:
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except (ProcessLookupError, ValueError, PermissionError):
+                    pass
+            for f in glob.glob(os.path.join(self._user_data_dir, "Singleton*")):
+                try:
+                    os.unlink(f)
+                except OSError:
+                    pass
+            if out:
+                time.sleep(0.2)                       # let the kills land before reaping
+        except Exception as e:
+            print(f"profile cleanup skipped: {e}")
+        self._reap_children()
+
+    @staticmethod
+    def _reap_children() -> int:
+        """Collect our own exited children (Chromium we launched or killed).
+
+        tini (compose `init: true`) only reaps orphans; a child of this process stays a
+        zombie until we wait() on it, and each failed launch while the rover is offline
+        left one or more behind (2,500+ in a day). Only zombies are touched."""
+        me, n = os.getpid(), 0
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                with open(f"/proc/{d}/stat") as f:
+                    st = f.read()
+                state, ppid = st[st.rindex(")") + 2:].split()[:2]
+                if state == "Z" and int(ppid) == me:
+                    os.waitpid(int(d), os.WNOHANG)
+                    n += 1
+            except (OSError, ValueError, ChildProcessError):
+                continue
+        return n
 
     def is_ready(self) -> bool:
         return bool(self.browser and self.page)
