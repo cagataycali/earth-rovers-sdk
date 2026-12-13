@@ -309,15 +309,24 @@ class BrowserService:
         return bool(await self.page.evaluate(
             "(r) => window.startRoverSpeaker(r)", rate))
 
-    async def push_rover_audio(self, b64: str) -> bool:
+    async def push_rover_audio(self, b64: str):
+        """Queue audio for the rover speaker. Returns {queued_s, start_s} (start_s: when the
+        chunk starts playing, on the browser's performance clock, the clock /rover-mic stamps
+        its chunks with), or False if the speaker is not started."""
         await self.initialize_browser()
-        return bool(await self.page.evaluate(
-            "(b) => window.pushRoverAudio(b)", b64))
+        return await self.page.evaluate("(b) => window.pushRoverAudio(b)", b64)
 
-    async def clear_rover_audio(self) -> bool:
+    async def clear_rover_audio(self) -> float:
+        """Stop all queued rover-speaker audio now. Returns seconds dropped."""
         if not self.page:
-            return True
-        return bool(await self.page.evaluate("() => window.clearRoverAudio()"))
+            return 0.0
+        return float(await self.page.evaluate("() => window.clearRoverAudio()") or 0.0)
+
+    async def rover_speaker_queued(self) -> float:
+        if not self.page:
+            return 0.0
+        return float(await self.page.evaluate(
+            "() => (window.roverSpeakerQueued ? window.roverSpeakerQueued() : 0)") or 0.0)
 
     async def stop_rover_speaker(self) -> bool:
         if not self.page:

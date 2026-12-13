@@ -507,6 +507,7 @@ window.playAudioToRover = playAudioToRover;
  * ============================================================ */
 window.__roverMic = {
   buffer: [],        // array of base64 PCM16 strings
+  ts: [],            // performance-clock seconds at the end of each chunk (same clock as the speaker's start_s)
   maxChunks: 200,    // ring cap (~ a few seconds)
   ctx: null,
   node: null,
@@ -603,7 +604,8 @@ async function startRoverMicCapture(targetRate) {
     const ds = _downsample(input, inRate, M.targetRate);
     const pcm16 = _floatTo16BitPCM(ds);
     M.buffer.push(_b64FromInt16(pcm16));
-    if (M.buffer.length > M.maxChunks) M.buffer.shift();
+    M.ts.push(performance.now() / 1000);
+    if (M.buffer.length > M.maxChunks) { M.buffer.shift(); M.ts.shift(); }
   };
   M.src.connect(M.node);
   // Keep the ScriptProcessor graph alive WITHOUT playing the rover mic out
@@ -621,9 +623,9 @@ async function startRoverMicCapture(targetRate) {
 function drainRoverMic() {
   const M = window.__roverMic;
   try { _healRoverMic(); } catch (e) {}
-  const chunks = M.buffer;
-  M.buffer = [];
-  return { rate: M.targetRate, chunks: chunks };
+  const chunks = M.buffer, ts = M.ts;
+  M.buffer = []; M.ts = [];
+  return { rate: M.targetRate, chunks: chunks, ts: ts, now: performance.now() / 1000 };
 }
 
 function stopRoverMicCapture() {
@@ -632,7 +634,7 @@ function stopRoverMicCapture() {
   try { if (M._silent) M._silent.disconnect(); } catch (e) {}
   try { if (M.src) M.src.disconnect(); } catch (e) {}
   try { if (M.ctx) M.ctx.close(); } catch (e) {}
-  M.running = false; M.buffer = []; M.mst = null;
+  M.running = false; M.buffer = []; M.ts = []; M.mst = null;
   return true;
 }
 
@@ -645,7 +647,7 @@ window.stopRoverMicCapture = stopRoverMicCapture;
  * Maintains ONE persistent custom audio track published to the
  * Agora channel; queued PCM chunks are scheduled back-to-back.
  * ============================================================ */
-window.__roverOut = { ctx: null, track: null, nextTime: 0, published: false, rate: 24000 };
+window.__roverOut = { ctx: null, track: null, nextTime: 0, published: false, rate: 24000, sources: new Set() };
 
 async function startRoverSpeaker(rate) {
   const O = window.__roverOut;
@@ -686,25 +688,45 @@ function pushRoverAudio(b64) {
   const now = O.ctx.currentTime;
   if (O.nextTime < now) O.nextTime = now;
   src.start(O.nextTime);
+  const startS = performance.now() / 1000 + (O.nextTime - now);   // when this chunk starts, performance clock
   O.nextTime += buf.duration;
-  return true;
+  // Keep every scheduled chunk so clearRoverAudio can really stop them: the model streams a
+  // reply faster than real time, so most of it is already scheduled when the owner interrupts.
+  O.sources.add(src);
+  src.onended = () => O.sources.delete(src);
+  return { queued_s: Math.max(0.001, O.nextTime - O.ctx.currentTime), start_s: startS };
 }
 
+/* Stop everything scheduled, including chunks already playing. Returns seconds dropped. */
 function clearRoverAudio() {
   const O = window.__roverOut;
-  if (O.ctx) O.nextTime = O.ctx.currentTime; // drop scheduled future (best-effort)
-  return true;
+  if (!O.ctx) return 0;
+  const dropped = Math.max(0, O.nextTime - O.ctx.currentTime);
+  for (const s of O.sources) {
+    try { s.onended = null; s.stop(); } catch (e) {}
+    try { s.disconnect(); } catch (e) {}
+  }
+  O.sources.clear();
+  O.nextTime = O.ctx.currentTime;
+  return dropped;
+}
+
+/* Seconds of audio still queued for the rover speaker. */
+function roverSpeakerQueued() {
+  const O = window.__roverOut;
+  return O.ctx ? Math.max(0, O.nextTime - O.ctx.currentTime) : 0;
 }
 
 async function stopRoverSpeaker() {
   const O = window.__roverOut;
   try { if (O.published && O.track) { await client.unpublish(O.track); O.track.close(); } } catch (e) {}
   try { if (O.ctx) await O.ctx.close(); } catch (e) {}
-  O.published = false; O.ctx = null; O.track = null;
+  O.published = false; O.ctx = null; O.track = null; O.sources = new Set();
   return true;
 }
 
 window.startRoverSpeaker = startRoverSpeaker;
 window.pushRoverAudio = pushRoverAudio;
 window.clearRoverAudio = clearRoverAudio;
+window.roverSpeakerQueued = roverSpeakerQueued;
 window.stopRoverSpeaker = stopRoverSpeaker;

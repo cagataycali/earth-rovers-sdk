@@ -548,7 +548,8 @@ async def rover_mic_start(request: Request):
 
 @app.get("/rover-mic")
 async def rover_mic_drain():
-    """Drain buffered rover-mic PCM16 chunks (base64). {rate, chunks:[b64,...]}"""
+    """Drain buffered rover-mic PCM16 chunks (base64): {rate, chunks:[b64,...], ts:[end of each
+    chunk, browser performance clock], now}."""
     try:
         return await browser_service.drain_rover_mic()
     except Exception as e:
@@ -592,8 +593,11 @@ async def rover_speaker_push(request: Request):
     if not b64:
         raise HTTPException(status_code=400, detail="audio (base64 pcm16) required")
     try:
-        await browser_service.push_rover_audio(b64)
-        return {"message": "ok"}
+        res = await browser_service.push_rover_audio(b64)
+        if not isinstance(res, dict):
+            return {"message": "speaker not started"}
+        return {"message": "ok", "queued_s": round(float(res.get("queued_s") or 0.0), 4),
+                "start_s": res.get("start_s")}
     except Exception as e:
         logger.error("rover-speaker/push error: %s", str(e))
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -602,8 +606,17 @@ async def rover_speaker_push(request: Request):
 @app.post("/rover-speaker/clear")
 async def rover_speaker_clear():
     try:
-        await browser_service.clear_rover_audio()
-        return {"message": "cleared"}
+        dropped = await browser_service.clear_rover_audio()
+        return {"message": "cleared", "dropped_s": round(dropped, 3)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@app.get("/rover-speaker/status")
+async def rover_speaker_status():
+    """Seconds of audio still queued for the rover speaker."""
+    try:
+        return {"queued_s": round(await browser_service.rover_speaker_queued(), 3)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
